@@ -93,7 +93,7 @@ envelcost project --gpus 8xH100 --seats 50
 
 ## 配置
 
-run 接收配置封装列表和任务选择，默认是离线模板分词；可选在线模式会实际请求。Tokenizer 回退可能使用字符估算，因此比较 profile 时应保留实际可用 tokenizer 信息。
+run 接收配置封装列表和任务选择，默认是离线模板分词；可选在线模式会实际请求。`multiplier_vs_baseline` 用同一个 tokenizer 分别统计 baseline 与候选封装的序列化文本（默认使用候选封装配置的 tokenizer），避免把词表差异混入封装格式开销；每条 profile 与报告都会记录 `tokenizer_name` 以及计数来自真实 tokenizer 还是字符估算回退（`tokenizer_source`: `real` / `fallback`）。Tokenizer 回退可能使用字符估算，因此比较 profile 时应保留实际可用 tokenizer 信息。
 
 非法输入会被拒绝而不是静默降级：`--harnesses` 为空（而不是省略该选项）是用法错误，未知 harness 会列出有效值；`--seats` 必须 ≥ 1，否则 `project` 输出一行 `error:` 并以退出码 1 结束，不打印投影表。
 

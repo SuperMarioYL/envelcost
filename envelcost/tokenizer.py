@@ -24,9 +24,12 @@ from __future__ import annotations
 import functools
 from typing import Literal
 
-__all__ = ["Tokenizer", "TokenizerName"]
+__all__ = ["Tokenizer", "TokenizerName", "TokenSource"]
 
 TokenizerName = Literal["openai", "deepseek"]
+# "real" = the configured real tokenizer (tiktoken cl100k, or the pinned
+# DeepSeek HF snapshot); "fallback" = the deterministic chars/token estimate.
+TokenSource = Literal["real", "fallback"]
 
 # Deterministic fallback ratios (chars→tokens) calibrated to the real BPEs.
 # cl100k compresses English+JSON ~4.0 chars/token; DeepSeek's vocab is broader
@@ -122,6 +125,21 @@ class Tokenizer:
             return self._count_openai(text)
         if name == "deepseek":
             return self._count_deepseek(text)
+        raise ValueError(f"unknown tokenizer name: {name!r}")
+
+    def source(self, name: TokenizerName) -> TokenSource:
+        """Whether counts under ``name`` use the real tokenizer or the fallback.
+
+        Recorded on every EnvelopeProfile so a store measured with the pinned
+        real tokenizer is distinguishable from one that fell back to the
+        deterministic chars/token estimate (e.g. offline without transformers).
+        """
+        if name == "openai":
+            self._ensure_tiktoken()
+            return "real" if self._tiktoken_ok else "fallback"
+        if name == "deepseek":
+            self._ensure_deepseek()
+            return "real" if self._deepseek_ok else "fallback"
         raise ValueError(f"unknown tokenizer name: {name!r}")
 
     @property

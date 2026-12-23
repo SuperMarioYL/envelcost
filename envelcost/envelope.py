@@ -107,6 +107,11 @@ class EnvelopeProfile:
     quality_score: float | None
     multiplier_vs_baseline: float
     measured_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # Provenance: which BPE name produced this profile's count, and whether it
+    # came from the pinned real tokenizer or the deterministic chars/token
+    # fallback. Legacy rows without these fields load as "unknown".
+    tokenizer_name: str = "unknown"
+    tokenizer_source: str = "unknown"
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -277,23 +282,30 @@ def measure_envelope(
     *,
     output_tokens: int = 0,
     quality_score: float | None = None,
+    tokenizer_name: str | None = None,
 ) -> EnvelopeProfile:
     """Compute an :class:`EnvelopeProfile` for one task under one envelope.
 
     Offline + reproducible: tokenize the serialized envelope text. The
     ``multiplier_vs_baseline`` is relative to the ``deepseek-native`` envelope
-    (1.0x): the Runner measures the native envelope first and passes its input
-    token count as ``baseline_input_tokens`` to every other envelope. When this
-    is ``None`` (the native envelope itself, or a standalone call) the envelope
-    is treated as its own baseline → multiplier 1.0, overhead 0.
+    (1.0x), computed by counting BOTH the baseline and candidate envelopes with
+    one shared tokenizer (``tokenizer_name``; defaults to the envelope's own
+    configured tokenizer). Using one vocabulary isolates envelope-format cost
+    from tokenizer choice, and the profile records ``tokenizer_name`` plus
+    ``tokenizer_source`` ("real" vs "fallback") so the basis is inspectable.
+
+    When ``baseline_input_tokens`` is ``None`` (the native envelope itself, or a
+    standalone call) the envelope is treated as its own baseline → multiplier
+    1.0, overhead 0.
 
     ``output_tokens`` / ``quality_score`` are model+task intrinsic, not envelope
     — they carry the m1 parity assertion (quality equal across envelopes, only
     token cost differs). Online mode (:mod:`envelcost.runner`) fills them from the
     DeepSeek API ``usage`` block; offline they stay at the defaults.
     """
+    name = tokenizer_name or envelope.tokenizer_name
     envelope_text = envelope.billed_input_text(task)
-    input_tokens = tokenizer.count(envelope_text, envelope.tokenizer_name)
+    input_tokens = tokenizer.count(envelope_text, name)
     if baseline_input_tokens is None:
         baseline_input_tokens = input_tokens
     overhead = max(input_tokens - baseline_input_tokens, 0)
@@ -308,4 +320,6 @@ def measure_envelope(
         envelope_overhead_tokens=overhead,
         quality_score=quality_score,
         multiplier_vs_baseline=round(multiplier, 4),
+        tokenizer_name=name,
+        tokenizer_source=tokenizer.source(name),
     )

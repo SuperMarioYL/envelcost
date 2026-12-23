@@ -24,7 +24,7 @@ import typer
 from . import __version__
 from .envelope import ENVELOPE_NAMES
 from .projector import AMORTIZATION_YEARS, Projector
-from .report import Reporter
+from .report import Reporter, render_table
 from .runner import (
     DEFAULT_HARNESSES,
     VARIANCE_MIN_HARNESSES,
@@ -76,7 +76,10 @@ def _parse_harnesses(raw: str) -> tuple[str, ...]:
         raise typer.BadParameter(
             f"unknown harness(es): {', '.join(bad)}. valid: {', '.join(ENVELOPE_NAMES)}"
         )
-    return tuple(parts)
+    # Deduplicate while preserving first-seen order: repeated names previously
+    # measured/reported/billed each (task, harness) pair twice while the store
+    # kept one row per pair (fix-duplicate-harness-names).
+    return tuple(dict.fromkeys(parts))
 
 
 def _resolve_task_ids(all_ids: list[str], task: str) -> list[str]:
@@ -117,6 +120,14 @@ def _resolve_task_ids(all_ids: list[str], task: str) -> list[str]:
             f"no tasks match --task '{task}'. available: {', '.join(all_ids)}"
         )
     return selected
+
+
+def _same_profile_set(a, b) -> bool:
+    """True when two profile lists hold identical rows (ignoring order)."""
+    def signature(profiles):
+        return sorted(json.dumps(p.to_dict(), sort_keys=True) for p in profiles)
+
+    return signature(a) == signature(b)
 
 
 @app.command()
@@ -160,30 +171,50 @@ def run(
             raise typer.Exit(1)
     else:
         profiles = runner.run_benchmark(harnesses=harness_list, task_ids=task_ids)
-    # Compute the variance report ONCE and feed both the rendered table/report
-    # files and the gate echo below — previously the same pure computation ran
-    # twice per `run` invocation (fix-run-command-duplicate-variance-computation).
+    if runner.online_failures:
+        # fix-online-failure-masks-and-overwrites: failed paid calls are not
+        # persisted or overwritten with output_tokens=0 fallbacks, and the run
+        # exits non-zero naming every failed (task, harness) pair.
+        failed = ", ".join(f"{tid}/{h}" for tid, h in runner.online_failures)
+        if profiles:
+            typer.echo(render_table(profiles))
+            typer.echo("")
+        typer.echo(f"error: online call(s) failed: {failed}", err=True)
+        raise typer.Exit(1)
+    # Compute the variance report ONCE for stdout, then render the PERSISTED
+    # report from the merged store so a supported subset run (`run --task ...`)
+    # does not overwrite the full-store report with a contradictory subset
+    # (fix-run-renders-report-from-store). When the store matches the current
+    # run (fresh store / full run) the already-computed report is reused.
     vr = runner.variance_report(profiles)
-    table = Reporter(store_dir=runner.store_dir).render(profiles, vr.to_dict())
-    typer.echo(table)
+    merged = runner.load_profiles()
+    if _same_profile_set(merged, profiles):
+        report_profiles, report_vr = profiles, vr
+    else:
+        report_profiles = merged
+        report_vr = runner.variance_report(merged)
+    Reporter(store_dir=runner.store_dir).render(report_profiles, report_vr.to_dict())
+    typer.echo(render_table(profiles))
     typer.echo("")
     if vr.floor_evaluable:
         floor_status = "HELD" if vr.floor_passed else "BROKEN — halt"
     else:
-        floor_status = "SKIPPED (<2 harnesses or <3 tasks)"
+        floor_status = "SKIPPED (<2 harnesses or <3 comparable tasks)"
     typer.echo(
-        f"m1 variance gate: {vr.tasks_above_gate}/{vr.task_count} tasks above 2.0x "
-        f"(done bar {'PASSED' if vr.gate_passed else 'NOT YET'}); "
+        f"m1 variance gate: {vr.tasks_above_gate}/{vr.comparable_tasks} comparable "
+        f"tasks above 2.0x (done bar {'PASSED' if vr.gate_passed else 'NOT YET'}); "
         f"kill floor (1.5x) {floor_status}"
     )
     if not vr.floor_evaluable:
         # mvp_plan §8 kill #1 is about cross-envelope variance over >=3/5 tasks;
-        # a smaller sample (one harness, or a `--task` subset) cannot evaluate
-        # it — surface both counts and do NOT report a HELD/BROKEN verdict.
+        # a smaller comparable sample (one harness, or a `--task` subset) cannot
+        # evaluate it — surface both counts and do NOT report a HELD/BROKEN
+        # verdict.
         typer.echo(
             f"insufficient sample for cross-variance evaluation "
             f"(harnesses: {len(vr.harnesses)}/{VARIANCE_MIN_HARNESSES}, "
-            f"tasks: {vr.task_count}/{VARIANCE_MIN_TASKS}); skipping kill gate"
+            f"tasks: {vr.comparable_tasks}/{VARIANCE_MIN_TASKS} comparable of "
+            f"{vr.task_count} measured); skipping kill gate"
         )
     elif not vr.floor_passed:
         typer.echo(

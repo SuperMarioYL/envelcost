@@ -43,22 +43,23 @@ _MD_TEMPLATE = """# envelcost report
 
 model: `{{ model }}`
 harnesses: {{ harnesses | join(", ") }}
-tasks: {{ task_count }}
+tasks: {{ task_count }} ({{ variance.comparable_tasks | default(task_count) }} comparable)
 
 ## per-envelope token cost
 
-| task_id | harness | input_tokens | envelope_overhead | multiplier_vs_baseline |
-|---|---|---:|---:|---:|
+| task_id | harness | tokenizer | input_tokens | envelope_overhead | multiplier_vs_baseline |
+|---|---|---|---:|---:|---:|
 {% for p in profiles -%}
-| {{ p.task_id }} | {{ p.harness }} | {{ p.input_tokens }} | {{ p.envelope_overhead_tokens }} | {{ "%.2fx" | format(p.multiplier_vs_baseline) }} |
+| {{ p.task_id }} | {{ p.harness }} | {{ p.tokenizer_name }} ({{ p.tokenizer_source }}) | {{ p.input_tokens }} | {{ p.envelope_overhead_tokens }} | {{ "%.2fx" | format(p.multiplier_vs_baseline) }} |
 {% endfor %}
 
 ## variance gate (mvp_plan §8 kill #1)
 
-- tasks above 2.0x (done bar): {{ variance.tasks_above_gate }} / {{ variance.task_count }}
-- tasks above 1.5x (kill floor): {{ variance.tasks_above_floor }} / {{ variance.task_count }}
-- gate: {{ "unevaluable (<2 harnesses or <3 tasks measured)" if not variance.floor_evaluable else ("passed" if variance.gate_passed else "not yet") }}
-- kill floor: {{ "skipped (<2 harnesses or <3 tasks)" if not variance.floor_evaluable else ("held" if variance.floor_passed else "BROKEN — halt") }}
+{% set comparable = variance.comparable_tasks | default(task_count) -%}
+- tasks above 2.0x (done bar): {{ variance.tasks_above_gate }} / {{ comparable }} comparable tasks
+- tasks above 1.5x (kill floor): {{ variance.tasks_above_floor }} / {{ comparable }} comparable tasks
+- gate: {{ "unevaluable (<2 harnesses or <3 comparable tasks)" if not variance.floor_evaluable else ("passed" if variance.gate_passed else "not yet") }}
+- kill floor: {{ "skipped (<2 harnesses or <3 comparable tasks)" if not variance.floor_evaluable else ("held" if variance.floor_passed else "BROKEN — halt") }}
 """
 
 
@@ -77,12 +78,13 @@ def render_markdown(
         )
     # Fallback (jinja2 missing): minimal hand-rolled MD.
     lines = ["# envelcost report", ""]
-    lines.append("| task_id | harness | input | overhead | mult |")
-    lines.append("|---|---|---:|---:|---:|")
+    lines.append("| task_id | harness | tokenizer | input | overhead | mult |")
+    lines.append("|---|---|---|---:|---:|---:|")
     for p in profiles:
         lines.append(
-            f"| {p.task_id} | {p.harness} | {p.input_tokens} | "
-            f"{p.envelope_overhead_tokens} | {p.multiplier_vs_baseline:.2f}x |"
+            f"| {p.task_id} | {p.harness} | {p.tokenizer_name} ({p.tokenizer_source}) | "
+            f"{p.input_tokens} | {p.envelope_overhead_tokens} | "
+            f"{p.multiplier_vs_baseline:.2f}x |"
         )
     return "\n".join(lines) + "\n"
 

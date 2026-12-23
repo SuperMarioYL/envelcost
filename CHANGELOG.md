@@ -4,6 +4,57 @@ All notable changes to **envelcost** are documented here. Versions follow the
 grill bug-hunt amendment cadence. Each entry lists the fix-ids from the
 amendment findings YAML.
 
+## [0.12.0] — 2026-12-24
+
+The v0.12.0 grill bug-hunt (amend-envelcost-v0.12.0). Eight fixes: the m1 gate
+now scores only comparable tasks, measured envelopes serialize as UTF-8 wire
+JSON, the store tolerates non-UTF-8 and wrong-typed rows, `run` renders its
+persisted report from the merged store, failed `--online` calls no longer
+masquerade as measurements, duplicate `--harnesses` names are deduplicated, and
+profiles record tokenizer provenance while the multiplier uses one shared
+tokenizer.
+
+### Fixed
+
+- **fix-variance-gate-comparable-tasks** (`envelcost/runner.py`,
+  `envelcost/report.py`, `envelcost/cli.py`): the m1 gate counted every stored
+  task, so single-harness tasks (degenerate 1.0 spread) inflated the sample and
+  partial or disjoint stores produced a false "kill floor: BROKEN" verdict.
+  Only tasks measured under >=2 harnesses are evaluated now; `task_count` and
+  `comparable_tasks` are both exposed in `to_dict()` and the persisted report
+  markdown, and insufficient comparable samples say skipped/unevaluable.
+- **fix-openai-envelope-utf8-serialization** (`envelcost/envelope.py`):
+  `ToolDef.openai_block` and the nested `call_args` serialization now pass
+  `ensure_ascii=False`, measuring UTF-8 wire JSON instead of `\uXXXX` escapes
+  (49 tokens vs 91 for the Chinese fixture; ASCII output unchanged).
+- **fix-non-utf8-store-decode** (`envelcost/runner.py`): both store readers
+  decode line-by-line so a single non-UTF-8 byte reaches the corrupt-row guard
+  instead of raising `UnicodeDecodeError` before it; the bad row is skipped with
+  the existing warning and `run`'s atomic rewrite self-heals the store.
+- **fix-corrupt-store-row-type-validation** (`envelcost/runner.py`): a shared
+  row validator rejects null/`"NaN"`/unquoted-`NaN` numeric values, wrong-typed
+  strings and invalid timestamps before constructing `EnvelopeProfile`, so
+  `report`/`project` survive and `run` self-heals instead of crashing later.
+- **fix-run-renders-report-from-store** (`envelcost/cli.py`): a supported
+  subset run (`run --task ...`) now renders the persisted report from the
+  merged store after upsert, keeping the full-store report consistent with
+  `profiles.jsonl` and `envelcost report`; stdout remains scoped to the current
+  invocation.
+- **fix-online-failure-masks-and-overwrites** (`envelcost/runner.py`,
+  `envelcost/cli.py`): failed `--online` calls (transport, timeout, HTTP
+  errors) are recorded per `(task_id, harness)` and never persisted as
+  `output_tokens=0` fallbacks; prior stored rows stay intact and the CLI exits
+  non-zero naming every failed pair.
+- **fix-duplicate-harness-names** (`envelcost/cli.py`): `_parse_harnesses`
+  deduplicates validated names preserving first-seen order, so repeated
+  `--harnesses` values no longer double measure, report or bill.
+- **fix-tokenizer-provenance-and-multiplier-basis** (`envelcost/envelope.py`,
+  `envelcost/runner.py`, `envelcost/report.py`, `envelcost/tokenizer.py`,
+  `README.md`, `README.en.md`): profiles and reports record `tokenizer_name`
+  and `tokenizer_source` (`real` or `fallback`), and `multiplier_vs_baseline`
+  counts both the baseline and candidate envelopes with one shared tokenizer
+  (cl100k fixture: 9102/2970 = 3.065 rather than the mixed-vocabulary 2.528).
+
 ## [0.11.0] — 2026-11-20
 
 The v0.11.0 grill bug-hunt (amend-envelcost-v0.11.0). Four fixes, all on the two

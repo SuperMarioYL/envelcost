@@ -83,6 +83,8 @@ def test_measure_native_is_baseline(tasks, tokenizer):
     assert prof.multiplier_vs_baseline == 1.0
     assert prof.envelope_overhead_tokens == 0
     assert prof.tool_call_envelope_sha
+    assert prof.tokenizer_name == "deepseek"
+    assert prof.tokenizer_source == tokenizer.source("deepseek")
 
 
 def test_measure_openai_exceeds_native(tasks, tokenizer):
@@ -90,14 +92,22 @@ def test_measure_openai_exceeds_native(tasks, tokenizer):
     native = get_envelope("deepseek-native")
     openai = get_envelope("openai-shape")
     native_prof = measure_envelope(task, native, tokenizer)
+    # Shared-tokenizer basis: count the native baseline with the same cl100k
+    # tokenizer used for openai-shape so the multiplier isolates format cost.
+    shared_native = tokenizer.count(native.billed_input_text(task), "openai")
     openai_prof = measure_envelope(
-        task, openai, tokenizer, baseline_input_tokens=native_prof.input_tokens
+        task, openai, tokenizer, baseline_input_tokens=shared_native
     )
     assert openai_prof.input_tokens >= native_prof.input_tokens
     assert openai_prof.envelope_overhead_tokens > 0
     # The cross-harness multiplier is the load-bearing m1 number: openai-shape
     # on DeepSeek must burn materially more tokens than native.
     assert openai_prof.multiplier_vs_baseline > 1.5
+    assert openai_prof.multiplier_vs_baseline == round(
+        openai_prof.input_tokens / shared_native, 4
+    )
+    assert openai_prof.tokenizer_name == "openai"
+    assert openai_prof.tokenizer_source == tokenizer.source("openai")
 
 
 def test_envelope_profile_to_dict_roundtrip(tasks, tokenizer):
@@ -110,6 +120,18 @@ def test_envelope_profile_to_dict_roundtrip(tasks, tokenizer):
     assert d["harness"] == "openai-shape"
     assert d["measured_at"] == prof.measured_at.isoformat()
     assert d["multiplier_vs_baseline"] == prof.multiplier_vs_baseline
+    assert d["tokenizer_name"] == "openai"
+    assert d["tokenizer_source"] in ("real", "fallback")
+
+
+def test_tokenizer_source_reports_real_or_fallback(tokenizer):
+    for name in ("openai", "deepseek"):
+        assert tokenizer.source(name) in ("real", "fallback")
+    # source() agrees with availability once the tokenizer was consulted.
+    tokenizer.count("hello", "openai")
+    assert tokenizer.source("openai") == (
+        "real" if tokenizer.openai_available else "fallback"
+    )
 
 
 def test_envelope_names_order():

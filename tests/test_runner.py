@@ -603,3 +603,307 @@ def test_three_task_run_is_evaluable(runner):
     assert vr.task_count == 3
     assert vr.floor_evaluable is True
     assert vr.floor_passed is True
+
+
+# --- v0.12.0 grill bug-hunt fixes (amend-envelcost-v0.12.0) ---
+
+# fix-variance-gate-comparable-tasks: the m1 gate must evaluate only tasks
+# measured under >=2 harnesses, and expose comparable_tasks separately.
+
+def test_variance_gate_mixed_partial_store_uses_comparable_subset(runner):
+    runner.run_benchmark(
+        harnesses=DEFAULT_HARNESSES, task_ids=["swe-bench-mini-001"]
+    )
+    runner.run_benchmark(
+        harnesses=("deepseek-native",),
+        task_ids=[
+            "swe-bench-mini-002",
+            "swe-bench-mini-003",
+            "swe-bench-mini-004",
+        ],
+    )
+    vr = runner.variance_report(runner.load_profiles())
+    # 4 tasks measured, only swe-bench-mini-001 has both harnesses.
+    assert vr.task_count == 4
+    assert vr.comparable_tasks == 1
+    assert vr.floor_evaluable is False
+    # n=1 comparable task is "skipped", not a BROKEN kill floor.
+    assert vr.floor_passed is True
+    assert vr.gate_passed is False
+    payload = vr.to_dict()
+    assert payload["task_count"] == 4
+    assert payload["comparable_tasks"] == 1
+    assert payload["floor_evaluable"] is False
+    assert payload["floor_passed"] is True
+
+
+def test_variance_gate_disjoint_incomplete_grid_has_zero_comparable_tasks(runner):
+    runner.run_benchmark(
+        harnesses=("openai-shape",), task_ids=["swe-bench-mini-001"]
+    )
+    runner.run_benchmark(
+        harnesses=("deepseek-native",),
+        task_ids=[
+            "swe-bench-mini-002",
+            "swe-bench-mini-003",
+            "swe-bench-mini-004",
+        ],
+    )
+    vr = runner.variance_report(runner.load_profiles())
+    assert vr.task_count == 4
+    assert vr.comparable_tasks == 0
+    assert vr.floor_evaluable is False
+    assert vr.floor_passed is True  # never BROKEN
+    assert vr.tasks_above_gate == 0
+    assert vr.tasks_above_floor == 0
+
+
+def test_default_run_exposes_total_and_comparable_task_counts(runner):
+    vr = runner.variance_report(runner.run_benchmark(harnesses=DEFAULT_HARNESSES))
+    assert vr.task_count == 5
+    assert vr.comparable_tasks == 5
+    assert vr.tasks_above_gate == 5
+    assert vr.tasks_above_floor == 5
+    assert vr.floor_evaluable is True
+    assert vr.floor_passed is True
+    assert vr.gate_passed is True
+    payload = vr.to_dict()
+    assert payload["task_count"] == 5
+    assert payload["comparable_tasks"] == 5
+
+
+# fix-non-utf8-store-decode: both readers decode per line so a non-UTF-8 row is
+# skipped with the existing corrupt-line warning and self-healed on rewrite.
+
+def test_load_profiles_skips_non_utf8_row(runner):
+    prof = runner.run_task("swe-bench-mini-001", "deepseek-native")
+    runner.store_dir.mkdir(parents=True, exist_ok=True)
+    store = runner.store_dir / "profiles.jsonl"
+    store.write_bytes(
+        json.dumps(prof.to_dict(), ensure_ascii=False).encode("utf-8")
+        + b"\n\xff\xfe\n"
+    )
+    with pytest.warns(UserWarning, match="skipping corrupt profiles.jsonl line"):
+        loaded = runner.load_profiles()
+    assert len(loaded) == 1
+    assert loaded[0].task_id == "swe-bench-mini-001"
+
+
+def test_store_reread_heals_non_utf8_row(runner):
+    prof = runner.run_task("swe-bench-mini-001", "deepseek-native")
+    runner.store_dir.mkdir(parents=True, exist_ok=True)
+    store = runner.store_dir / "profiles.jsonl"
+    store.write_bytes(
+        json.dumps(prof.to_dict(), ensure_ascii=False).encode("utf-8")
+        + b"\n\xff\xfe\n"
+    )
+    with pytest.warns(
+        UserWarning, match="skipping corrupt profiles.jsonl line during store"
+    ):
+        runner.run_benchmark(
+            harnesses=("deepseek-native",), task_ids=["swe-bench-mini-001"]
+        )
+    raw = store.read_bytes()
+    assert b"\xff\xfe" not in raw
+    assert len(runner.load_profiles()) == 1
+
+
+def test_load_profiles_skips_utf8_malformed_json_control(runner):
+    prof = runner.run_task("swe-bench-mini-001", "deepseek-native")
+    runner.store_dir.mkdir(parents=True, exist_ok=True)
+    store = runner.store_dir / "profiles.jsonl"
+    store.write_text(
+        json.dumps(prof.to_dict()) + "\n{not json\n", encoding="utf-8"
+    )
+    with pytest.warns(UserWarning, match="skipping corrupt profiles.jsonl line"):
+        loaded = runner.load_profiles()
+    assert len(loaded) == 1
+
+
+# fix-corrupt-store-row-type-validation: wrong-typed/NaN fields are rejected by
+# the shared row validator instead of crashing variance_report/Projector later.
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"multiplier_vs_baseline": None},
+        {"multiplier_vs_baseline": "NaN"},
+        {"multiplier_vs_baseline": float("nan")},
+        {"multiplier_vs_baseline": 0},
+        {"multiplier_vs_baseline": -1.5},
+        {"input_tokens": "12"},
+        {"input_tokens": float("nan")},
+        {"output_tokens": None},
+        {"envelope_overhead_tokens": "NaN"},
+        {"harness": 7},
+        {"task_id": None},
+        {"model": ["deepseek"]},
+        {"quality_score": "NaN"},
+        {"measured_at": "not-a-date"},
+    ],
+    ids=[
+        "null-multiplier",
+        "string-nan-multiplier",
+        "unquoted-nan-multiplier",
+        "zero-multiplier",
+        "negative-multiplier",
+        "string-input-tokens",
+        "nan-input-tokens",
+        "null-output-tokens",
+        "string-nan-overhead",
+        "nonstring-harness",
+        "null-task-id",
+        "nonstring-model",
+        "string-nan-quality",
+        "bad-measured-at",
+    ],
+)
+def test_load_profiles_skips_wrong_type_rows(runner, mutation):
+    prof = runner.run_task("swe-bench-mini-001", "deepseek-native")
+    row = prof.to_dict()
+    row.update(mutation)
+    runner.store_dir.mkdir(parents=True, exist_ok=True)
+    store = runner.store_dir / "profiles.jsonl"
+    store.write_text(
+        json.dumps(prof.to_dict(), ensure_ascii=False)
+        + "\n"
+        + json.dumps(row, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning, match="skipping corrupt profiles.jsonl line"):
+        loaded = runner.load_profiles()
+    assert len(loaded) == 1
+    assert loaded[0].multiplier_vs_baseline == prof.multiplier_vs_baseline
+
+
+def test_store_reread_self_heals_wrong_type_row(runner):
+    prof = runner.run_task("swe-bench-mini-001", "deepseek-native")
+    bad = prof.to_dict()
+    bad["task_id"] = "swe-bench-mini-999"
+    bad["multiplier_vs_baseline"] = None
+    runner.store_dir.mkdir(parents=True, exist_ok=True)
+    store = runner.store_dir / "profiles.jsonl"
+    store.write_text(
+        json.dumps(prof.to_dict(), ensure_ascii=False)
+        + "\n"
+        + json.dumps(bad, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.warns(
+        UserWarning, match="skipping corrupt profiles.jsonl line during store"
+    ):
+        runner.run_benchmark(
+            harnesses=("deepseek-native",), task_ids=["swe-bench-mini-002"]
+        )
+    loaded = runner.load_profiles()
+    assert {p.task_id for p in loaded} == {
+        "swe-bench-mini-001",
+        "swe-bench-mini-002",
+    }
+
+
+# fix-tokenizer-provenance-and-multiplier-basis: profiles/reports record the
+# tokenizer name + real-vs-fallback source, and the multiplier counts both
+# envelopes with one shared tokenizer.
+
+def test_profile_records_tokenizer_provenance_and_shared_ratio(runner):
+    from envelcost.envelope import get_envelope
+
+    task = runner.tasks.by_id("swe-bench-mini-001")
+    native_env = get_envelope("deepseek-native")
+    openai_env = get_envelope("openai-shape")
+    native_prof = runner.run_task("swe-bench-mini-001", "deepseek-native")
+    openai_prof = runner.run_task("swe-bench-mini-001", "openai-shape")
+
+    assert native_prof.multiplier_vs_baseline == 1.0
+    assert native_prof.tokenizer_name == "deepseek"
+    assert native_prof.tokenizer_source in ("real", "fallback")
+    assert openai_prof.tokenizer_name == "openai"
+    assert openai_prof.tokenizer_source in ("real", "fallback")
+
+    tok = runner.tokenizer
+    openai_tokens = tok.count(openai_env.billed_input_text(task), "openai")
+    native_tokens = tok.count(native_env.billed_input_text(task), "openai")
+    expected = round(openai_tokens / native_tokens, 4)
+    assert openai_prof.multiplier_vs_baseline == expected
+    if tok.openai_available:
+        # cl100k fixture: 9102 / 2970 = 3.0646 (3.065 to 3dp), not the
+        # mixed-vocabulary 2.528 or 2.811.
+        assert openai_prof.input_tokens == 9102
+        assert openai_prof.envelope_overhead_tokens == 9102 - 2970
+        assert openai_prof.multiplier_vs_baseline == round(9102 / 2970, 4)
+        assert round(openai_prof.multiplier_vs_baseline, 3) == 3.065
+        assert openai_prof.multiplier_vs_baseline not in (2.528, 2.811)
+
+
+def test_profile_provenance_distinguishes_hf_tokenizer_availability(tmp_path):
+    from envelcost.tokenizer import Tokenizer
+
+    class _FakeDeepSeekEnc:
+        def encode(self, text, add_special_tokens=False):
+            return list(text)
+
+    tok_real = Tokenizer()
+    tok_real._deepseek_ok = True
+    tok_real._deepseek_enc = _FakeDeepSeekEnc()
+    tok_fallback = Tokenizer()
+    tok_fallback._deepseek_ok = False
+    tok_fallback._deepseek_enc = None
+
+    real_runner = Runner(tokenizer=tok_real, store_dir=tmp_path / "real")
+    fallback_runner = Runner(tokenizer=tok_fallback, store_dir=tmp_path / "fb")
+    real_prof = real_runner.run_task("swe-bench-mini-001", "deepseek-native")
+    fallback_prof = fallback_runner.run_task(
+        "swe-bench-mini-001", "deepseek-native"
+    )
+    assert real_prof.tokenizer_source == "real"
+    assert fallback_prof.tokenizer_source == "fallback"
+    assert real_prof.input_tokens != fallback_prof.input_tokens
+    # The openai-shape multiplier uses the shared cl100k tokenizer for both
+    # envelopes, independent of HF availability.
+    if tok_real.openai_available:
+        assert real_runner.run_task(
+            "swe-bench-mini-001", "openai-shape"
+        ).multiplier_vs_baseline == fallback_runner.run_task(
+            "swe-bench-mini-001", "openai-shape"
+        ).multiplier_vs_baseline
+
+
+def test_report_records_tokenizer_provenance(runner):
+    from envelcost.report import render_json, render_markdown
+
+    profiles = runner.run_benchmark(harnesses=DEFAULT_HARNESSES)
+    variance = runner.variance_report(profiles).to_dict()
+    md = render_markdown(profiles, variance)
+    assert "tokenizer" in md
+    for p in profiles:
+        assert p.tokenizer_name in md
+        assert p.tokenizer_source in md
+    payload = json.loads(render_json(profiles, variance))
+    for row in payload["profiles"]:
+        assert row["tokenizer_name"] in ("openai", "deepseek")
+        assert row["tokenizer_source"] in ("real", "fallback")
+
+
+def test_report_markdown_exposes_total_and_comparable_task_counts(runner):
+    from envelcost.report import render_markdown
+
+    profiles = runner.run_benchmark(harnesses=DEFAULT_HARNESSES)
+    variance = runner.variance_report(profiles).to_dict()
+    md = render_markdown(profiles, variance)
+    assert "tasks: 5" in md
+    assert "5 / 5 comparable tasks" in md
+    assert "kill floor: held" in md
+    assert "gate: passed" in md
+
+
+def test_readmes_document_shared_tokenizer_basis_and_fallback():
+    root = _repo_root()
+    zh = (root / "README.md").read_text(encoding="utf-8")
+    en = (root / "README.en.md").read_text(encoding="utf-8")
+    assert "tokenizer_name" in zh and "tokenizer_source" in zh
+    assert "fallback" in zh and "同一" in zh
+    assert "tokenizer_name" in en and "tokenizer_source" in en
+    assert "shared tokenizer" in en and "fallback" in en

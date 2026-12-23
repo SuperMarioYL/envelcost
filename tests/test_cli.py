@@ -562,9 +562,9 @@ def test_project_partial_store_marks_unmeasured_not_fits(cli_runner, tmp_path):
     assert "openai-shape unmeasured" in result.output, result.output
     assert "openai-shape fits" not in result.output
     assert "openai-shape does NOT fit" not in result.output
-    # The measured harness still gets a real row (its 3.2x ratio means NO) and
-    # the definitional baseline still gets its verdict.
-    assert "claude-code-cliproxy  3.14x    64    20     NO" in result.output, result.output
+    # The measured harness still gets a real row (its shared-tokenizer ratio
+    # means NO) and the definitional baseline still gets its verdict.
+    assert "claude-code-cliproxy  3.40x    64    18     NO" in result.output, result.output
     assert "deepseek-native fits" in result.output
     # The table must not carry a fabricated openai-shape row.
     assert "openai-shape          1.00x" not in result.output
@@ -621,3 +621,396 @@ def test_single_task_report_md_says_skipped(cli_runner, tmp_path):
     assert "kill floor: skipped" in md, md
     assert "gate: unevaluable" in md, md
     assert "held" not in md, md
+
+
+# --- v0.12.0 grill bug-hunt fixes (amend-envelcost-v0.12.0) ---
+
+
+def test_mixed_partial_store_report_says_skipped_not_broken(cli_runner, tmp_path):
+    """fix-variance-gate-comparable-tasks (end-to-end): a mixed partial store
+    (one task measured under both harnesses, others under one) must report the
+    gate unevaluable, never BROKEN."""
+    store = tmp_path / ".envelcost"
+    r1 = cli_runner.invoke(
+        app,
+        [
+            "run", "--harnesses", "deepseek-native,openai-shape",
+            "--task", "swe-bench-mini-001", "--store", str(store),
+        ],
+    )
+    assert r1.exit_code == 0, r1.output
+    r2 = cli_runner.invoke(
+        app,
+        [
+            "run", "--harnesses", "deepseek-native",
+            "--task", "swe-bench-mini-002,swe-bench-mini-003,swe-bench-mini-004",
+            "--store", str(store),
+        ],
+    )
+    assert r2.exit_code == 0, r2.output
+    result = cli_runner.invoke(app, ["report", "--store", str(store)])
+    assert result.exit_code == 0, result.output
+
+    import json as _json
+
+    payload = _json.loads((store / "envelcost-report.json").read_text(encoding="utf-8"))
+    variance = payload["variance"]
+    assert variance["task_count"] == 4
+    assert variance["comparable_tasks"] == 1
+    assert variance["floor_evaluable"] is False
+    assert variance["floor_passed"] is True  # skipped, not BROKEN
+
+    md = (store / "envelcost-report.md").read_text(encoding="utf-8")
+    assert "comparable" in md
+    assert "BROKEN" not in md
+    assert "kill floor: skipped" in md
+    assert "gate: unevaluable" in md
+
+
+def test_report_and_project_survive_non_utf8_store_row(cli_runner, tmp_path):
+    """fix-non-utf8-store-decode: a non-UTF-8 row is skipped with a warning and
+    both report/project still exit 0; a subsequent run self-heals the store."""
+    store = tmp_path / ".envelcost"
+    run_result = cli_runner.invoke(
+        app,
+        ["run", "--harnesses", "deepseek-native,openai-shape", "--store", str(store)],
+    )
+    assert run_result.exit_code == 0, run_result.output
+    store_path = store / "profiles.jsonl"
+    with store_path.open("ab") as f:
+        f.write(b"\xff\xfe\n")
+
+    with pytest.warns(UserWarning, match="skipping corrupt profiles.jsonl line"):
+        report_result = cli_runner.invoke(app, ["report", "--store", str(store)])
+    assert report_result.exit_code == 0, report_result.output
+    assert "swe-bench-mini-001" in report_result.output
+
+    with pytest.warns(UserWarning, match="skipping corrupt profiles.jsonl line"):
+        project_result = cli_runner.invoke(
+            app,
+            ["project", "--gpus", "8xH100", "--seats", "50", "--store", str(store)],
+        )
+    assert project_result.exit_code == 0, project_result.output
+
+    with pytest.warns(
+        UserWarning, match="skipping corrupt profiles.jsonl line during store"
+    ):
+        heal_result = cli_runner.invoke(
+            app,
+            [
+                "run", "--harnesses", "deepseek-native",
+                "--task", "swe-bench-mini-001", "--store", str(store),
+            ],
+        )
+    assert heal_result.exit_code == 0, heal_result.output
+    assert b"\xff\xfe" not in store_path.read_bytes()
+
+
+def test_report_and_project_survive_wrong_type_store_row(cli_runner, tmp_path):
+    """fix-corrupt-store-row-type-validation: a row with every key present but
+    multiplier_vs_baseline=null is skipped with the warning instead of crashing
+    report/project later."""
+    import json as _json
+
+    store = tmp_path / ".envelcost"
+    run_result = cli_runner.invoke(
+        app,
+        ["run", "--harnesses", "deepseek-native,openai-shape", "--store", str(store)],
+    )
+    assert run_result.exit_code == 0, run_result.output
+    valid = Runner(store_dir=store).load_profiles()[0]
+    bad = valid.to_dict()
+    bad["task_id"] = "swe-bench-mini-999"
+    bad["multiplier_vs_baseline"] = None
+    with (store / "profiles.jsonl").open("a", encoding="utf-8") as f:
+        f.write(_json.dumps(bad) + "\n")
+
+    with pytest.warns(UserWarning, match="skipping corrupt profiles.jsonl line"):
+        report_result = cli_runner.invoke(app, ["report", "--store", str(store)])
+    assert report_result.exit_code == 0, report_result.output
+    with pytest.warns(UserWarning, match="skipping corrupt profiles.jsonl line"):
+        project_result = cli_runner.invoke(
+            app,
+            ["project", "--gpus", "8xH100", "--seats", "50", "--store", str(store)],
+        )
+    assert project_result.exit_code == 0, project_result.output
+
+
+def test_subset_run_preserves_full_store_report_and_scopes_stdout(cli_runner, tmp_path):
+    """fix-run-renders-report-from-store: a subset run after a full run must
+    keep the merged 10-row report in the store while stdout shows only the
+    current run's rows."""
+    import json as _json
+
+    store = tmp_path / ".envelcost"
+    full = cli_runner.invoke(app, ["run", "--store", str(store)])
+    assert full.exit_code == 0, full.output
+    assert len(Runner(store_dir=store).load_profiles()) == 10
+
+    subset = cli_runner.invoke(
+        app, ["run", "--task", "swe-bench-mini-001", "--store", str(store)]
+    )
+    assert subset.exit_code == 0, subset.output
+
+    loaded = Runner(store_dir=store).load_profiles()
+    assert len(loaded) == 10
+    payload = _json.loads((store / "envelcost-report.json").read_text(encoding="utf-8"))
+    assert len(payload["profiles"]) == 10
+    variance = payload["variance"]
+    assert variance["task_count"] == 5
+    assert variance["comparable_tasks"] == 5
+    assert variance["floor_evaluable"] is True
+    assert variance["gate_passed"] is True
+    assert variance["floor_passed"] is True
+
+    md_after_run = (store / "envelcost-report.md").read_text(encoding="utf-8")
+    assert "gate: passed" in md_after_run
+    assert "kill floor: held" in md_after_run
+
+    # Stdout reflects only this invocation's two rows.
+    stdout_rows = [
+        line for line in subset.output.splitlines() if "swe-bench-mini-" in line
+    ]
+    assert len(stdout_rows) == 2
+    assert all("swe-bench-mini-001" in line for line in stdout_rows)
+
+    report_result = cli_runner.invoke(app, ["report", "--store", str(store)])
+    assert report_result.exit_code == 0, report_result.output
+    assert (store / "envelcost-report.md").read_text(encoding="utf-8") == md_after_run
+
+
+# fix-duplicate-harness-names: repeated --harnesses names are deduplicated
+# before measuring, reporting and billing.
+
+def test_duplicate_harness_names_are_deduplicated_offline(cli_runner, tmp_path):
+    import json as _json
+
+    store = tmp_path / ".envelcost"
+    result = cli_runner.invoke(
+        app,
+        [
+            "run", "--harnesses", "openai-shape,openai-shape",
+            "--store", str(store),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    stdout_rows = [
+        line for line in result.output.splitlines() if "swe-bench-mini-" in line
+    ]
+    assert len(stdout_rows) == 5
+    payload = _json.loads((store / "envelcost-report.json").read_text(encoding="utf-8"))
+    assert len(payload["profiles"]) == 5
+    md = (store / "envelcost-report.md").read_text(encoding="utf-8")
+    md_rows = [line for line in md.splitlines() if line.startswith("| swe-bench-mini-")]
+    assert len(md_rows) == 5
+    stored_lines = [
+        line
+        for line in (store / "profiles.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(stored_lines) == 5
+    assert {p.harness for p in Runner(store_dir=store).load_profiles()} == {
+        "openai-shape"
+    }
+
+
+def test_duplicate_harness_names_online_bills_once(cli_runner, tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    fake = _FakeClient()
+    monkeypatch.setattr(httpx, "Client", lambda *a, **k: fake)
+    store = tmp_path / ".envelcost"
+    result = cli_runner.invoke(
+        app,
+        [
+            "run", "--online", "--harnesses", "openai-shape,openai-shape",
+            "--store", str(store),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    # 5 tasks x 1 unique harness -> 5 POSTs, not 10.
+    assert len(fake.posts) == 5
+    assert len(Runner(store_dir=store).load_profiles()) == 5
+
+
+def test_parse_harnesses_deduplicates_preserving_order():
+    from envelcost.cli import _parse_harnesses
+
+    assert _parse_harnesses(
+        "openai-shape,openai-shape,deepseek-native,openai-shape"
+    ) == ("openai-shape", "deepseek-native")
+
+
+# fix-online-failure-masks-and-overwrites: failed --online calls exit non-zero
+# naming the pair, never store fallback rows, and preserve prior stored rows.
+
+class _UsageClient(_FakeClient):
+    """Recording httpx.Client fake returning a configurable usage payload."""
+
+    def __init__(self, payload: dict) -> None:
+        super().__init__()
+        self.payload = payload
+
+    def post(self, url, headers=None, json=None):
+        self.posts.append(json or {})
+        return _PayloadResponse(self.payload)
+
+
+class _PayloadResponse:
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class _RaisingClient:
+    """httpx.Client fake whose post() raises a transport exception."""
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+        self.posts = 0
+
+    def __enter__(self) -> "_RaisingClient":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+    def post(self, url, headers=None, json=None):
+        self.posts += 1
+        raise self.exc
+
+
+class _StatusRaisingResponse:
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+    def raise_for_status(self) -> None:
+        request = httpx.Request("POST", "https://api.deepseek.com/v1/chat/completions")
+        response = httpx.Response(self.code, request=request)
+        raise httpx.HTTPStatusError(
+            f"HTTP {self.code}", request=request, response=response
+        )
+
+    def json(self) -> dict:
+        return {}
+
+
+class _StatusRaisingClient:
+    def __init__(self, code: int) -> None:
+        self.code = code
+        self.posts = 0
+
+    def __enter__(self) -> "_StatusRaisingClient":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+    def post(self, url, headers=None, json=None):
+        self.posts += 1
+        return _StatusRaisingResponse(self.code)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["connect", "read-timeout", "http-401", "http-429", "http-500"],
+)
+def test_online_failure_exits_nonzero_and_preserves_prior_row(
+    cli_runner, tmp_path, monkeypatch, failure
+):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    store = tmp_path / ".envelcost"
+
+    # Seed a real online row (output_tokens=88).
+    ok_client = _UsageClient({"usage": {"completion_tokens": 88}})
+    monkeypatch.setattr(httpx, "Client", lambda *a, **k: ok_client)
+    ok = cli_runner.invoke(
+        app,
+        [
+            "run", "--online", "--harnesses", "openai-shape",
+            "--task", "swe-bench-mini-001", "--store", str(store),
+        ],
+    )
+    assert ok.exit_code == 0, ok.output
+    seeded = Runner(store_dir=store).load_profiles()
+    assert len(seeded) == 1 and seeded[0].output_tokens == 88
+
+    if failure == "connect":
+        failing = _RaisingClient(httpx.ConnectError("connection failed"))
+    elif failure == "read-timeout":
+        failing = _RaisingClient(httpx.ReadTimeout("read timed out"))
+    else:
+        failing = _StatusRaisingClient(int(failure.split("-")[1]))
+    monkeypatch.setattr(httpx, "Client", lambda *a, **k: failing)
+
+    with pytest.warns(UserWarning, match="online call failed"):
+        result = cli_runner.invoke(
+            app,
+            [
+                "run", "--online", "--harnesses", "openai-shape",
+                "--task", "swe-bench-mini-001", "--store", str(store),
+            ],
+        )
+    assert result.exit_code != 0, result.output
+    assert "swe-bench-mini-001/openai-shape" in result.output, result.output
+
+    loaded = Runner(store_dir=store).load_profiles()
+    rows = [
+        p
+        for p in loaded
+        if p.task_id == "swe-bench-mini-001" and p.harness == "openai-shape"
+    ]
+    assert len(rows) == 1
+    assert rows[0].output_tokens == 88  # prior real measurement preserved
+
+
+def test_online_failure_fresh_store_writes_no_fallback_rows(
+    cli_runner, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *a, **k: _RaisingClient(httpx.ConnectError("down")),
+    )
+    store = tmp_path / ".envelcost"
+    with pytest.warns(UserWarning, match="online call failed"):
+        result = cli_runner.invoke(
+            app,
+            [
+                "run", "--online", "--harnesses", "openai-shape",
+                "--task", "swe-bench-mini-001", "--store", str(store),
+            ],
+        )
+    assert result.exit_code != 0, result.output
+    assert "swe-bench-mini-001/openai-shape" in result.output, result.output
+    assert not (store / "profiles.jsonl").exists()
+
+
+def test_online_success_control_stores_output_tokens(
+    cli_runner, tmp_path, monkeypatch
+):
+    import warnings as _w
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    ok_client = _UsageClient({"usage": {"completion_tokens": 88}})
+    monkeypatch.setattr(httpx, "Client", lambda *a, **k: ok_client)
+    store = tmp_path / ".envelcost"
+    with _w.catch_warnings(record=True) as caught:
+        _w.simplefilter("always")
+        result = cli_runner.invoke(
+            app,
+            [
+                "run", "--online", "--harnesses", "openai-shape",
+                "--task", "swe-bench-mini-001", "--store", str(store),
+            ],
+        )
+    assert result.exit_code == 0, result.output
+    assert not any("online call failed" in str(w.message) for w in caught)
+    loaded = Runner(store_dir=store).load_profiles()
+    assert len(loaded) == 1
+    assert loaded[0].output_tokens == 88

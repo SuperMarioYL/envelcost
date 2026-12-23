@@ -207,8 +207,8 @@
           "zh": "配置"
         },
         "body": {
-          "en": "run accepts a configured harness list and task selection; its default path is offline template tokenization. Optional online mode makes real requests. Degenerate input is rejected, not defaulted: an empty --harnesses value, an unknown harness, a non-matching --task, a bad --gpus spec or --seats below 1 surfaces as a one-line error with a non-zero exit, not a traceback or a plausible-looking table. Outputs state only what the store supports: project reports an unmeasured harness as unmeasured rather than at an invented 1.0x, and the gate line marks the 1.5x kill floor unevaluable below 2 harnesses or 3 tasks. Tokenizer fallback can use character-based estimates, so retain which tokenizer was available when comparing profiles.",
-          "zh": "run 接收配置封装列表和任务选择，默认是离线模板分词；可选在线模式会实际请求。退化输入被拒绝而不是套用默认值：空的 --harnesses、未知 harness、不匹配的 --task、错误的 --gpus 规格或小于 1 的 --seats 都输出一行错误并以非零退出码结束，不会倾倒 traceback，也不会打印看起来合理的表。输出只陈述 store 里真实的依据：project 把未测量的 harness 报为 unmeasured，而不是编造 1.0x；少于 2 个 harness 或 3 个任务时，判据行把 1.5x kill floor 标为不可评估。Tokenizer 回退可能使用字符估算，因此比较 profile 时应保留实际可用 tokenizer 信息。"
+          "en": "run accepts a configured harness list and task selection; its default path is offline template tokenization. Optional online mode makes real requests. Degenerate input is rejected, not defaulted: an empty --harnesses value, an unknown harness, a non-matching --task, a bad --gpus spec or --seats below 1 surfaces as a one-line error with a non-zero exit, not a traceback or a plausible-looking table. Outputs state only what the store supports: project reports an unmeasured harness as unmeasured rather than at an invented 1.0x, and the gate line marks the 1.5x kill floor unevaluable below 2 harnesses or 3 tasks. Tokenizer fallback can use character-based estimates, so retain which tokenizer was available when comparing profiles. Every profile and report records `tokenizer_name` and `tokenizer_source` (real or fallback), and `multiplier_vs_baseline` counts baseline and candidate envelopes with one shared tokenizer; failed `--online` calls are named per (task, harness) and exit non-zero instead of being stored as output_tokens=0 measurements.",
+          "zh": "run 接收配置封装列表和任务选择，默认是离线模板分词；可选在线模式会实际请求。退化输入被拒绝而不是套用默认值：空的 --harnesses、未知 harness、不匹配的 --task、错误的 --gpus 规格或小于 1 的 --seats 都输出一行错误并以非零退出码结束，不会倾倒 traceback，也不会打印看起来合理的表。输出只陈述 store 里真实的依据：project 把未测量的 harness 报为 unmeasured，而不是编造 1.0x；少于 2 个 harness 或 3 个任务时，判据行把 1.5x kill floor 标为不可评估。Tokenizer 回退可能使用字符估算，因此比较 profile 时应保留实际可用 tokenizer 信息。每条 profile 与报告记录 `tokenizer_name` 和 `tokenizer_source`（real 或 fallback），`multiplier_vs_baseline` 用同一个共享 tokenizer 统计 baseline 与候选封装；失败的 `--online` 调用按 (task, harness) 报告并以非零退出，不会写成 output_tokens=0 的成功测量。"
         }
       },
       {
@@ -224,8 +224,14 @@
       }
     ]
   },
-  "content_version": "v0.11.0",
+  "content_version": "v0.12.0",
   "changelog": [
+    {
+      "version": "v0.12.0",
+      "date": "2026-12-24",
+      "zh": "v0.12.0：m1 方差判定门只统计至少被 2 个 harness 测过的可比较任务，并在报告 JSON/MD 中同时给出总任务数与 comparable_tasks——此前只测单个 harness 的任务会以 1.0x 扩散度混入样本，部分或不相交的 store 因此误报「kill floor: BROKEN」。openai-shape 工具块与 call_args 现在以 UTF-8 JSON 序列化（不再把中文转成 \\uXXXX 转义，中文 fixture 由 91 token 回到 49 token）。store 逐行宽松解码并校验字段类型：单个非 UTF-8 行、null/\"NaN\" 数值或错类型字符串会被跳过并告警，report/project 不再崩，下一次 run 原子重写自愈。`run --task` 子集运行改为从合并后的 store 渲染持久化报告，stdout 仍只显示本次运行。失败的 `--online` 调用不再降级成 output_tokens=0 并覆盖旧测量，而是按 (task, harness) 报告并非零退出。重复的 `--harnesses` 名字会去重，避免重复测量与计费。每条 profile 与报告记录 `tokenizer_name` 和 `tokenizer_source`（real 或 fallback），`multiplier_vs_baseline` 用同一个共享 tokenizer 统计 baseline 与候选封装的序列化文本（cl100k fixture: 9102/2970 = 3.065，而非混用词表的 2.528/2.811）。",
+      "en": "v0.12.0: the m1 variance gate now scores only comparable tasks measured under at least two harnesses and exposes both task_count and comparable_tasks in report JSON/MD — previously single-harness tasks contributed a degenerate 1.0 spread, so partial or disjoint stores falsely reported 'kill floor: BROKEN'. openai-shape tool blocks and call_args now serialize as UTF-8 JSON (non-ASCII text no longer becomes \\uXXXX escapes; the Chinese fixture drops from 91 to 49 tokens). The store decodes line-by-line leniently and validates field types: a non-UTF-8 row, null/\"NaN\" numbers or wrong-typed strings are skipped with a warning, report/project survive, and the next run's atomic rewrite self-heals the store. A supported `run --task` subset now renders its persisted report from the merged store while stdout stays scoped to the current run. Failed `--online` calls no longer become output_tokens=0 measurements that overwrite prior rows; failures are named per (task, harness) and exit non-zero. Repeated `--harnesses` names are deduplicated before measuring or billing. Every profile and report records `tokenizer_name` and `tokenizer_source` (real or fallback), and `multiplier_vs_baseline` counts both baseline and candidate serialized envelopes with one shared tokenizer (cl100k fixture: 9102/2970 = 3.065, not the mixed-vocabulary 2.528/2.811)."
+    },
     {
       "version": "v0.11.0",
       "date": "2026-11-20",

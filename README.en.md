@@ -93,7 +93,7 @@ envelcost project --gpus 8xH100 --seats 50
 
 ## Configuration
 
-run accepts a configured harness list and task selection; its default path is offline template tokenization. Optional online mode makes real requests. Tokenizer fallback can use character-based estimates, so retain which tokenizer was available when comparing profiles.
+run accepts a configured harness list and task selection; its default path is offline template tokenization. Optional online mode makes real requests. `multiplier_vs_baseline` counts both the baseline and candidate serialized envelopes with one shared tokenizer (the candidate envelope's configured tokenizer by default), so vocabulary differences are not mixed into the envelope-format overhead; every profile and report records `tokenizer_name` and whether the count came from the real tokenizer or the character-ratio fallback (`tokenizer_source`: `real` / `fallback`). Tokenizer fallback can use character-based estimates, so retain which tokenizer was available when comparing profiles.
 
 Invalid input is rejected rather than silently degraded: an empty `--harnesses` value (as opposed to omitting the option) is a usage error and unknown harness names are listed back; `--seats` must be >= 1, otherwise `project` prints a one-line `error:` and exits 1 without a projection table.
 

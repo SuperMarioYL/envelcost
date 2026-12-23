@@ -18,8 +18,11 @@ and surfaces a clear warning if the response shape differs.
 from __future__ import annotations
 
 import json
+import math
 import os
+import warnings
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from .config import ENVELCOST_STORE, TasksConfig, load_tasks
@@ -52,6 +55,7 @@ class VarianceReport:
 
     model: str
     task_count: int
+    comparable_tasks: int  # tasks measured under >=2 harnesses
     harnesses: tuple[str, ...]
     per_task_multiplier: dict[str, dict[str, float]]
     tasks_above_gate: int
@@ -64,6 +68,7 @@ class VarianceReport:
         return {
             "model": self.model,
             "task_count": self.task_count,
+            "comparable_tasks": self.comparable_tasks,
             "harnesses": list(self.harnesses),
             "per_task_multiplier": self.per_task_multiplier,
             "tasks_above_gate": self.tasks_above_gate,
@@ -72,6 +77,61 @@ class VarianceReport:
             "floor_passed": self.floor_passed,
             "floor_evaluable": self.floor_evaluable,
         }
+
+
+_STORED_STRING_FIELDS = ("harness", "model", "task_id", "tool_call_envelope_sha", "measured_at")
+_STORED_TOKEN_FIELDS = ("input_tokens", "output_tokens", "envelope_overhead_tokens")
+
+
+def _is_finite_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _profile_from_stored_row(d: object) -> EnvelopeProfile:
+    """Validate one decoded store row and build its EnvelopeProfile.
+
+    fix-corrupt-store-row-type-validation: ``EnvelopeProfile`` is a plain
+    dataclass with no type/range checks, so a row whose keys were all present
+    but whose values were e.g. ``null`` / ``"NaN"`` / an unquoted ``NaN``
+    literal constructed a profile that later crashed ``variance_report`` or
+    ``Projector``. Both store readers share this guard and skip such rows with
+    the existing corrupt-line warning so ``report``/``project`` survive and a
+    subsequent ``run`` self-heals the store.
+    """
+    if not isinstance(d, dict):
+        raise ValueError(f"stored profile row is not an object: {type(d).__name__}")
+    for key in _STORED_STRING_FIELDS:
+        if key not in d:
+            raise KeyError(key)
+        if not isinstance(d[key], str):
+            raise ValueError(
+                f"{key} must be a string, got {type(d[key]).__name__}"
+            )
+    for key in _STORED_TOKEN_FIELDS:
+        if key not in d:
+            raise KeyError(key)
+        if not _is_finite_number(d[key]):
+            raise ValueError(f"{key} must be a finite number, got {d[key]!r}")
+    if "multiplier_vs_baseline" not in d:
+        raise KeyError("multiplier_vs_baseline")
+    multiplier = d["multiplier_vs_baseline"]
+    if not _is_finite_number(multiplier) or multiplier <= 0:
+        raise ValueError(
+            f"multiplier_vs_baseline must be a finite number > 0, got {multiplier!r}"
+        )
+    quality = d.get("quality_score")
+    if quality is not None and not _is_finite_number(quality):
+        raise ValueError(f"quality_score must be a finite number or null, got {quality!r}")
+    for key in ("tokenizer_name", "tokenizer_source"):
+        if key in d and not isinstance(d[key], str):
+            raise ValueError(f"{key} must be a string, got {type(d[key]).__name__}")
+    row = dict(d)
+    row["measured_at"] = datetime.fromisoformat(d["measured_at"])
+    return EnvelopeProfile(**row)
 
 
 class Runner:
@@ -90,6 +150,9 @@ class Runner:
         self.tokenizer = tokenizer or default_tokenizer()
         self.model = model
         self.store_dir = Path(store_dir) if store_dir else ENVELCOST_STORE
+        # (task_id, harness) pairs whose online call failed during the latest
+        # run_online; the CLI exits non-zero naming them.
+        self.online_failures: list[tuple[str, str]] = []
 
     # --- offline (reproducible, no network) ---
     def run_task(self, task_id: str, harness: str) -> EnvelopeProfile:
@@ -105,16 +168,23 @@ class Runner:
         # Offline we set a constant parity score; online fills it from a diff pass.
         if env.is_baseline:
             return measure_envelope(task, env, self.tokenizer, quality_score=1.0)
-        # Measure the native baseline for this task under its own tokenizer,
-        # then use it as the reference for the non-baseline envelope.
+        # Compute the multiplier with ONE shared tokenizer: count both the
+        # native baseline and this candidate's serialized envelopes under the
+        # candidate's configured tokenizer (`env.tokenizer_name`, recorded on
+        # the profile). Mixing vocabularies (cl100k numerator / DeepSeek
+        # denominator) conflated tokenizer choice with envelope-format cost.
         native = get_envelope("deepseek-native")
-        native_prof = measure_envelope(task, native, self.tokenizer)
+        shared_name = env.tokenizer_name
+        baseline_tokens = self.tokenizer.count(
+            native.billed_input_text(task), shared_name
+        )
         return measure_envelope(
             task,
             env,
             self.tokenizer,
-            baseline_input_tokens=native_prof.input_tokens,
+            baseline_input_tokens=baseline_tokens,
             quality_score=1.0,
+            tokenizer_name=shared_name,
         )
 
     def run_benchmark(
@@ -151,28 +221,39 @@ class Runner:
         # a held gate (fix-kill-gate-holds-when-baseline-absent). Measuring the
         # real spread makes the §8 kill #1 gate correct regardless of whether
         # the baseline harness was measured.
+        # fix-variance-gate-comparable-tasks: only tasks measured under >=2
+        # distinct harnesses carry cross-harness information. A single-harness
+        # task has a degenerate 1.0 spread and must not inflate the sample (a
+        # partial or incomplete-grid store otherwise produced a false BROKEN
+        # verdict from zero comparable tasks). Keep per_task_multiplier for
+        # display, but evaluate the gate over this comparable subset.
+        comparable = {
+            tid: mults for tid, mults in per_task.items() if len(mults) >= 2
+        }
         above_gate = above_floor = 0
-        for tid, mults in per_task.items():
+        for tid, mults in comparable.items():
             spread = max(mults.values()) / min(mults.values())
             if spread >= VARIANCE_GATE_MULTIPLIER:
                 above_gate += 1
             if spread >= VARIANCE_FLOOR:
                 above_floor += 1
         n = len(per_task)
+        comparable_n = len(comparable)
         # mvp_plan §8 kill #1 is about CROSS-envelope variance over the 5-task
         # grid: it is unevaluable when fewer than 2 distinct harnesses were
-        # measured (no comparison) OR fewer than 3 tasks were measured (the
-        # criterion's ">=3/5 tasks" sample size). Both preconditions must hold;
-        # the old harness-only check let `run --task <one id>` report the floor
-        # as HELD from a single task the criterion never covers.
+        # measured (no comparison) OR fewer than 3 comparable tasks were
+        # measured (the criterion's ">=3/5 tasks" sample size). Both
+        # preconditions must hold.
         floor_evaluable = (
-            len(harnesses) >= VARIANCE_MIN_HARNESSES and n >= VARIANCE_MIN_TASKS
+            len(harnesses) >= VARIANCE_MIN_HARNESSES
+            and comparable_n >= VARIANCE_MIN_TASKS
         )
-        gate = n >= VARIANCE_MIN_TASKS and above_gate >= VARIANCE_MIN_TASKS
+        gate = comparable_n >= VARIANCE_MIN_TASKS and above_gate >= VARIANCE_MIN_TASKS
         floor = (above_floor >= VARIANCE_MIN_TASKS) if floor_evaluable else True
         return VarianceReport(
             model=self.model,
             task_count=n,
+            comparable_tasks=comparable_n,
             harnesses=harnesses,
             per_task_multiplier=per_task,
             tasks_above_gate=above_gate,
@@ -202,23 +283,32 @@ class Runner:
         # Load existing rows, then upsert by (task_id, harness) — last wins.
         index: dict[tuple[str, str], dict] = {}
         if out.exists():
-            for line in out.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
+            # Read raw bytes so a non-UTF-8 row reaches the per-line guard
+            # instead of failing whole-file decoding before any try/except
+            # (fix-non-utf8-store-decode).
+            for raw in out.read_bytes().splitlines():
                 try:
-                    d = json.loads(line)
-                    index[(d["task_id"], d["harness"])] = d
-                except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
+                    line = raw.decode("utf-8")
+                    if not line.strip():
+                        continue
+                    profile = _profile_from_stored_row(json.loads(line))
+                    index[(profile.task_id, profile.harness)] = profile.to_dict()
+                except (
+                    UnicodeDecodeError,
+                    json.JSONDecodeError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                ) as e:
                     # fix-corrupt-store-line-bricks-all-commands: a legacy
                     # pre-atomic-append partial write, a hand edit, or any
                     # externally-corrupted row must not abort the whole load —
                     # doing so would brick ``run``'s self-heal re-read on the
                     # same corrupt line. Skip the bad row; the atomic rewrite
                     # below drops it for good on the next write.
-                    import warnings
                     warnings.warn(
                         f"skipping corrupt profiles.jsonl line during store "
-                        f"re-read: {e!r}; line={line!r}"
+                        f"re-read: {e!r}; line={raw!r}"
                     )
                     continue
         for p in profiles:
@@ -234,24 +324,27 @@ class Runner:
         f = self.store_dir / "profiles.jsonl"
         if not f.exists():
             return []
-        from datetime import datetime
         out: list[EnvelopeProfile] = []
-        for line in f.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
+        for raw in f.read_bytes().splitlines():
             try:
-                d = json.loads(line)
-                d["measured_at"] = datetime.fromisoformat(d["measured_at"])
-                out.append(EnvelopeProfile(**d))
-            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
+                line = raw.decode("utf-8")
+                if not line.strip():
+                    continue
+                out.append(_profile_from_stored_row(json.loads(line)))
+            except (
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as e:
                 # fix-corrupt-store-line-bricks-all-commands: a single malformed
                 # line (legacy partial write / hand edit / external corruption)
                 # must not abort the whole load and brick report/project. Skip
                 # the bad row; a subsequent ``envelcost run`` upserts over the
                 # gap and self-heals the store.
-                import warnings
                 warnings.warn(
-                    f"skipping corrupt profiles.jsonl line: {e!r}; line={line!r}"
+                    f"skipping corrupt profiles.jsonl line: {e!r}; line={raw!r}"
                 )
                 continue
         return out
@@ -273,6 +366,12 @@ class Runner:
         :meth:`run_benchmark`, so ``--online --harnesses <X> --task <Y>`` bills
         only the selected (harness, task) pairs through the paid API — never the
         full 5-task × 3-envelope grid. Defaults mirror :meth:`run_benchmark`.
+
+        Transport / HTTP failures are never turned into output_tokens=0
+        measurements: the failed pair is warned about, recorded in
+        ``self.online_failures`` (so the CLI exits non-zero naming it), and
+        nothing is persisted for it — a previously stored row for that pair
+        stays untouched (fix-online-failure-masks-and-overwrites).
         """
         import httpx
 
@@ -285,6 +384,7 @@ class Runner:
         url = f"{base.rstrip('/')}/v1/chat/completions"
         ids = task_ids or [t.task_id for t in self.tasks.tasks]
         profiles: list[EnvelopeProfile] = []
+        self.online_failures = []
         with httpx.Client(timeout=120) as client:
             for tid in ids:
                 task = self.tasks.by_id(tid)
@@ -319,7 +419,6 @@ class Runner:
                         # zero) — fall back to the offline measurement so the
                         # profile is still complete.
                         if not isinstance(usage, dict) or "completion_tokens" not in usage:
-                            import warnings
                             warnings.warn(
                                 f"online usage block for {task.task_id}/{hname} "
                                 f"has a non-standard shape (expected "
@@ -337,11 +436,17 @@ class Runner:
                         prof.output_tokens = out_tok
                         profiles.append(prof)
                     except Exception as e:  # noqa: BLE001 - surface, don't crash
-                        import warnings
+                        # fix-online-failure-masks-and-overwrites: a failed paid
+                        # call used to fall back to an offline profile (output 0)
+                        # that was then upserted over a previously successful
+                        # online row, while the CLI exited 0. Record the failed
+                        # pair and skip persisting it; the CLI reports the
+                        # failures and exits non-zero.
                         warnings.warn(
                             f"online call failed for {task.task_id}/{hname}: {e}; "
-                            "falling back to offline measurement",
+                            "no measurement stored for this pair"
                         )
-                        profiles.append(self.run_task(task.task_id, hname))
-        self._store(profiles)
+                        self.online_failures.append((task.task_id, hname))
+        if profiles:
+            self._store(profiles)
         return profiles
