@@ -83,6 +83,7 @@ class ToolDef:
                 "parameters": self.parameters,
             }},
             separators=(",", ":"),
+            ensure_ascii=False,
         )
 
 
@@ -193,7 +194,9 @@ def _claude_code_tool_serializer(tools: list[ToolDef]) -> str:
 
 def _openai_turn_wrapper(task: "CodingTask", tool: ToolDef, turn: int) -> str:
     """One OpenAI-shape round trip: assistant tool_calls + tool result message."""
-    call_args = json.dumps({"query": task.task_id, "turn": turn}, separators=(",", ":"))
+    call_args = json.dumps(
+        {"query": task.task_id, "turn": turn}, separators=(",", ":"), ensure_ascii=False
+    )
     return (
         '{"role":"assistant","content":null,"tool_calls":'
         f'[{{"id":"call_{turn}","type":"function","function":'

@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from envelcost.config import load_tasks
+from envelcost.config import CodingTask, load_tasks
 from envelcost.envelope import (
     ENVELOPE_NAMES,
     EnvelopeProfile,
@@ -115,3 +115,71 @@ def test_envelope_profile_to_dict_roundtrip(tasks, tokenizer):
 def test_envelope_names_order():
     # deepseek-native is the baseline (first) by contract.
     assert ENVELOPE_NAMES[0] == "deepseek-native"
+
+
+# fix-openai-envelope-utf8-serialization: the openai-shape envelope must
+# serialize non-ASCII tool text as UTF-8 wire JSON, not \uXXXX escapes.
+
+CHINESE_TOOL = ToolDef(
+    name="read",
+    description="读取目标文件的内容",
+    parameters={
+        "type": "object",
+        "properties": {"path": {"type": "string", "description": "目标文件的路径"}},
+        "required": ["path"],
+    },
+)
+
+ASCII_TOOL = ToolDef(
+    name="read",
+    description="read a file",
+    parameters={
+        "type": "object",
+        "properties": {"path": {"type": "string", "description": "absolute file path"}},
+        "required": ["path"],
+    },
+)
+
+
+def test_openai_block_serializes_non_ascii_as_utf8(tokenizer):
+    block = CHINESE_TOOL.openai_block()
+    assert "\\u" not in block
+    assert "读取目标文件的内容" in block
+    assert block == json.dumps(
+        json.loads(block), separators=(",", ":"), ensure_ascii=False
+    )
+    # Wire-UTF-8 token count, not the inflated escaped form (~93 tokens).
+    assert tokenizer.count(block, "openai") == 49
+    native = CHINESE_TOOL.native_block()
+    assert tokenizer.count(native, "openai") == 17
+
+
+def test_openai_block_ascii_unchanged(tokenizer):
+    block = ASCII_TOOL.openai_block()
+    assert block == json.dumps(
+        json.loads(block), separators=(",", ":"), ensure_ascii=False
+    )
+    # ensure_ascii=False leaves ASCII-only output untouched.
+    assert tokenizer.count(block, "openai") == 43
+
+
+def test_openai_turn_wrapper_serializes_non_ascii_call_args_as_utf8(tokenizer):
+    task = CodingTask(
+        task_id="任务-001",
+        prompt="修复这个文件",
+        tools=[CHINESE_TOOL],
+        tool_call_sequence=[CHINESE_TOOL],
+        turns=1,
+    )
+    text = get_envelope("openai-shape").serialize(task)
+    assert "\\u" not in text
+    utf8_args = json.dumps(
+        {"query": "任务-001", "turn": 1}, separators=(",", ":"), ensure_ascii=False
+    )
+    assert utf8_args in text
+    # The escaped JSON form would carry \uXXXX and a larger token count.
+    escaped_args = json.dumps(
+        {"query": "任务-001", "turn": 1}, separators=(",", ":")
+    )
+    assert tokenizer.count(utf8_args, "openai") < tokenizer.count(escaped_args, "openai")
+
