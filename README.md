@@ -66,7 +66,7 @@ source .venv/bin/activate
   <img src="./assets/presentation/process-light.svg" width="960" alt="Process diagram">
 </picture>
 
-The output shows both exact representations and their tokenizer counts; it makes no live harness performance claim.
+输出给出两种精确表示及各自的 tokenizer 计数；它不声称任何实时 harness 性能。
 
 ```text
 {"representation": "compact", "text": "[tool:read] Read a file\nargs: path", "tokens_same_cl100k": 12}
@@ -97,7 +97,7 @@ run 接收配置封装列表和任务选择，默认是离线模板分词；可�
 
 非法输入会被拒绝而不是静默降级：`--harnesses` 为空（而不是省略该选项）是用法错误，未知 harness 会列出有效值；`--seats` 必须 ≥ 1，否则 `project` 输出一行 `error:` 并以退出码 1 结束，不打印投影表。
 
-输出也只在有依据时给结论：`project` 只投影已有测量（或作为 1.0x 基准的 `deepseek-native`）的 harness，未测量的 harness 不再按 1.0x 编造比值，而是以 `unmeasured` 列出（`project --json` 的 `unmeasured` 字段同理）；m1 的 1.5x kill floor 只有在 ≥2 个 harness 且 ≥3 个任务被测量时才给出 HELD/BROKEN，样本更小时显示 SKIPPED 并注明实际样本量。
+输出也只在有依据时给结论：`project` 只投影已有测量（或作为 1.0x 基准的 `deepseek-native`）的 harness，未测量的 harness 不再按 1.0x 编造比值，而是以 `unmeasured` 列出（`project --json` 的 `unmeasured` 字段同理）；m1 的 1.5x kill floor 只有在 ≥2 个 harness 且 ≥3 个可比较任务（由至少两个 harness 测过的任务）时才给出 HELD/BROKEN，样本更小时显示 SKIPPED 并注明实际样本量；报告的 JSON 与 Markdown 同时给出总任务数 `task_count` 和可比较任务数 `comparable_tasks`。
 
 ## 集成与职责分工
 
@@ -118,6 +118,12 @@ run 接收配置封装列表和任务选择，默认是离线模板分词；可�
 | Profile JSONL | Measured serialized-text counts |
 | Capacity model | Explicit scenario assumptions |
 
+## 路线图
+
+- **已实现** — 离线与可选在线的 `run`、`report`、容量场景 `project`，双语 README，CI 与发布工作流。
+- **下一步** — 真实 harness 封装记录与更多封装配置的对比。
+- **不在范围** — 交互式 Web UI、多租户团队看板、非 DeepSeek 模型。
+
 ## 限制与后续方向
 
 - 封装模板是项目建模，不是证明当前同名调用框架行为的抓包记录。
@@ -129,3 +135,5 @@ run 接收配置封装列表和任务选择，默认是离线模板分词；可�
 ## 许可与贡献
 
 许可见 [LICENSE](./LICENSE). 反馈问题时请提供最小输入、执行命令和实际输出。
+
+MIT © 2026 SuperMarioYL

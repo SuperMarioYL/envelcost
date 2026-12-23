@@ -55,6 +55,22 @@ tokenizer.
   counts both the baseline and candidate envelopes with one shared tokenizer
   (cl100k fixture: 9102/2970 = 3.065 rather than the mixed-vocabulary 2.528).
 
+### Tests
+
+- Variance gate: comparable-task evaluation against mixed partial stores, a
+  disjoint incomplete grid and the full 5×2 run; `task_count` /
+  `comparable_tasks` in report JSON and Markdown; single-task skip unchanged.
+- Envelope: UTF-8 openai-shape blocks and nested `call_args` (Chinese fixture
+  49 tokens vs 91; ASCII fixture unchanged at 43).
+- Store: non-UTF-8 rows, null/`"NaN"`/unquoted-`NaN` numeric values and
+  wrong-typed strings are skipped with the corrupt-line warning; `run` heals
+  the store while keeping valid rows.
+- CLI/online: subset run renders the merged-store report consistently; failed
+  `--online` calls exit non-zero, name the failed pairs, and preserve prior
+  rows; duplicate `--harnesses` names measure/report/bill once.
+- Tokenizer: profiles and reports record `tokenizer_name` / `tokenizer_source`,
+  and the multiplier equals the ratio of one shared tokenizer's counts.
+
 ## [0.11.0] — 2026-11-20
 
 The v0.11.0 grill bug-hunt (amend-envelcost-v0.11.0). Four fixes, all on the two

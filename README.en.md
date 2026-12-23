@@ -97,7 +97,7 @@ run accepts a configured harness list and task selection; its default path is of
 
 Invalid input is rejected rather than silently degraded: an empty `--harnesses` value (as opposed to omitting the option) is a usage error and unknown harness names are listed back; `--seats` must be >= 1, otherwise `project` prints a one-line `error:` and exits 1 without a projection table.
 
-Outputs only state what the data supports: `project` projects only harnesses that have measurements (or `deepseek-native`, which is the 1.0x reference), and an unmeasured harness is listed as `unmeasured` instead of being given an invented 1.0x ratio (the same list appears in the `unmeasured` field of `project --json`); the m1 1.5x kill floor reports HELD/BROKEN only when >=2 harnesses and >=3 tasks were measured, and otherwise says SKIPPED with the actual sample counts.
+Outputs only state what the data supports: `project` projects only harnesses that have measurements (or `deepseek-native`, which is the 1.0x reference), and an unmeasured harness is listed as `unmeasured` instead of being given an invented 1.0x ratio (the same list appears in the `unmeasured` field of `project --json`); the m1 1.5x kill floor reports HELD/BROKEN only when >=2 harnesses and >=3 comparable tasks (tasks measured under at least two harnesses) were measured, and otherwise says SKIPPED with the actual sample counts; report JSON and Markdown expose both the total `task_count` and `comparable_tasks`.
 
 ## Integrations and responsibilities
 
@@ -118,6 +118,12 @@ The following routes are implemented in the source. Choose the input that matche
 | Profile JSONL | Measured serialized-text counts |
 | Capacity model | Explicit scenario assumptions |
 
+## Roadmap
+
+- **Shipped** — offline and optional online `run`, `report`, and the capacity-scenario `project` command, bilingual READMEs, CI and release workflows.
+- **Next** — real harness envelope captures and comparisons across more envelope configurations.
+- **Out of scope** — interactive Web UI, multi-tenant team dashboard, non-DeepSeek models.
+
 ## Limits and next steps
 
 - The envelope templates are project models, not captures proving the behavior of named current harnesses.
@@ -129,3 +135,5 @@ Reliable capacity decisions require real harness captures, equivalent task quali
 ## License and contributions
 
 See [LICENSE](./LICENSE). When reporting an issue, include a minimal input, the command, and the observed output.
+
+MIT © 2026 SuperMarioYL

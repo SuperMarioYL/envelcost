@@ -15,7 +15,6 @@ Three commands map to the m1/m2/m3 milestones:
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import Optional
 
@@ -222,7 +221,7 @@ def run(
             "core thesis falsified (mvp_plan §8 kill #1). Halt.",
             err=True,
         )
-        sys.exit(1)
+        raise typer.Exit(1)
 
 
 @app.command()

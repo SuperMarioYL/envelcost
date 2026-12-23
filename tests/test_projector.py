@@ -97,9 +97,13 @@ def test_projector_multiplier_mean():
     assert proj.multiplier_for("openai-shape") == 4.0
 
 
-def test_projector_unmeasured_harness_defaults_parity():
+def test_projector_baseline_is_definitional_parity():
+    """Only the baseline keeps a definitional 1.0x multiplier with no profiles;
+    an unmeasured non-baseline harness has no known multiplier (see
+    test_multiplier_for_baseline_stays_parity)."""
     proj = Projector(profiles=[])
     assert proj.multiplier_for("deepseek-native") == 1.0
+    assert proj.multiplier_for("openai-shape") is None
 
 
 def test_project_native_fits_openai_does_not():
@@ -145,12 +149,13 @@ def test_projection_to_dict_serializable():
 
 
 def test_projector_from_store_empty(tmp_path):
-    """No measurements yet → projection still runs with parity defaults."""
+    """No measurements yet → only the definitional baseline row projects at
+    1.0x; the other summary-named harness is reported unmeasured."""
     proj = Projector.from_store(store_dir=tmp_path / ".envelcost")
     projection = proj.project("4xH100", 30)
-    # No profiles → all harnesses default to 1.0x.
-    for r in projection.rows:
-        assert r.multiplier == 1.0
+    assert {r.harness for r in projection.rows} == {"deepseek-native"}
+    assert projection.rows[0].multiplier == 1.0
+    assert projection.unmeasured == ["openai-shape"]
 
 
 def _write_store_openai_only(store_dir, n_tasks: int = 5) -> None:
